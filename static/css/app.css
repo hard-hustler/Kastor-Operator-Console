@@ -472,3 +472,10 @@ body.zoomed .minimap{display:block}
   .conn span:last-child{overflow:hidden;text-overflow:ellipsis}
   .pg-end{display:none}
 }
+
+/* data source settings */
+.set-row select,.set-row input[type="text"]{height:36px;border:1px solid var(--border-1);border-radius:4px;background:var(--fg-1);color:var(--text-1);padding:0 8px}
+.set-row input[type="text"]{flex:1;min-width:0}
+.src-pick{display:flex;gap:6px;align-items:center}
+.set-row[hidden],.grp[hidden],.bench-note[hidden]{display:none}
+@media (pointer:coarse){.set-row select,.set-row input[type="text"]{height:44px}}

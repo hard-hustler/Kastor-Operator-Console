@@ -118,6 +118,14 @@
       <label class="layer"><input type="checkbox" id="lyr3d"><span>3D view</span></label>
     </div>
     <div id="paneSettings" hidden>
+      <div class="set-row"><label for="srcSelect">Data source</label>
+        <span class="src-pick"><select id="srcSelect"><option value="sim">Simulator</option><option value="kastor">Kastor server</option></select>
+        <button id="btnSrcApply" class="btn primary">Apply</button></span>
+      </div>
+      <div class="set-row" id="srvRow" hidden>
+        <label for="srvUrl">Server</label>
+        <input id="srvUrl" type="text" inputmode="url" spellcheck="false" placeholder="/kastor">
+      </div>
       <div class="set-row"><span>Alert sounds</span><button id="btnSound" class="btn" aria-pressed="true">On</button></div>
       <div class="set-row"><span>Display size</span>
         <div class="ui-scale" role="group" aria-label="Display size">
@@ -147,19 +155,24 @@
  
 <aside id="bench" class="bench" hidden aria-label="Test bench">
   <div class="bench-head"><h2>Test bench</h2><button id="benchClose" class="btn small">Close</button></div>
-  <p class="bench-note">The console talks to a mock server over a simulated link. Break the link and watch how confirmed state and pending requests stay separate.</p>
-  <div class="grp">
+  <p class="bench-note sim-only">The console talks to a mock server over a simulated link. Break the link and watch how confirmed state and pending requests stay separate.</p>
+  <div class="grp live-only" hidden>
+    <h3>Kastor server</h3>
+    <p id="liveInfo" class="bench-note"></p>
+    <button id="btnRasp" class="btn small">Simulate tiles reporting (POST /rasp)</button>
+  </div>
+  <div class="grp sim-only">
     <h3>Link</h3>
     <button id="btnNet" class="btn small">Disconnect</button>
     <label class="row" for="lat">Delay <input id="lat" type="range" min="0" max="1500" step="50" value="250"><output id="latOut">250 ms</output></label>
     <label class="check"><input id="dup" type="checkbox"> Duplicate some messages</label>
     <label class="check"><input id="reord" type="checkbox"> Deliver some messages out of order</label>
   </div>
-  <div class="grp">
+  <div class="grp sim-only">
     <h3>Server</h3>
     <label class="check"><input id="rejNext" type="checkbox"> Reject the next command</label>
   </div>
-  <div class="grp">
+  <div class="grp sim-only">
     <h3>Selected side</h3>
     <div class="btnrow">
       <button id="fFreeze" class="btn small">Freeze sensor</button>
