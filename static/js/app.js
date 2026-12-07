@@ -1,5 +1,5 @@
 import { normalizeTileTelemetry } from './telemetry.js';
-import { KastorClient, applySideList, applyUpdates, toConsoleTiles, layoutAround } from './kastor-source.js';
+import { KastorClient, applySideList, applyUpdates, toConsoleTiles, layoutAround, reportedHazards, loadSitePlan } from './kastor-source.js';
 
 (function(){
 'use strict';
@@ -30,15 +30,18 @@ var RESERVED=toSet(Object.keys(WORLD.pads).map(function(k){return WORLD.pads[k];
 /* ================= console state ================= */
 /* ================= data source: built-in simulator or the Kastor server ================= */
 var SOURCE=(function(){
-  var p=new URLSearchParams(location.search),src=p.get('source'),srv=p.get('server');
+  var p=new URLSearchParams(location.search),src=p.get('source'),srv=p.get('server'),plan=p.get('plan');
   try{
     if(src)localStorage.setItem('kastor-source',src);
     if(srv!==null)localStorage.setItem('kastor-server',srv);
+    if(plan!==null)localStorage.setItem('kastor-plan',plan);
     src=src||localStorage.getItem('kastor-source');
     srv=srv!==null?srv:localStorage.getItem('kastor-server');
+    plan=plan!==null?plan:localStorage.getItem('kastor-plan');
   }catch(e){}
-  // '/kastor' is the path tools/kastor_proxy.py forwards to the Flask server (same origin, no CORS needed)
-  return {live:src==='kastor',server:srv||'/kastor'};
+  // '/kastor' is the path tools/kastor_proxy.py forwards to the Flask server (same origin, no CORS needed).
+  // plan: optional site plan file (obstacles, route, pads) for live mode, since the server sends none.
+  return {live:src==='kastor',server:srv||'/kastor',plan:(plan||'').trim()};
 })();
 var S={
   connection:'resyncing',      // live | offline | resyncing
@@ -298,7 +301,7 @@ function applyMsg(msg){
   invalidate();
 }
 function buildLayout(l){
-  var L={list:l.cells,cells:toSet(l.cells),obst:toSet(l.obstacles),route:toSet(l.route),routeList:l.route,pads:l.pads,reserved:toSet(Object.keys(l.pads).map(function(k){return l.pads[k];}))};
+  var L={list:l.cells,cells:toSet(l.cells),obst:toSet(l.obstacles),hazards:l.hazards||[],hazard:toSet((l.hazards||[]).map(function(h){return [h.q,h.r];})),planWaiting:!!l.planWaiting,route:toSet(l.route),routeList:l.route,pads:l.pads,reserved:toSet(Object.keys(l.pads).map(function(k){return l.pads[k];}))};
   var xs=[],ys=[];
   l.cells.forEach(function(c){var p=px(c[0],c[1]);xs.push(p.x);ys.push(p.y);});
   var pad=HS*1.15;
@@ -443,6 +446,7 @@ function cellChecks(tile,i){
   if(!L.cells.has(tk))return {ok:false,why:'This side faces outside the working area.'};
   if(L.reserved.has(tk))return {ok:false,why:'That cell is reserved for the start, finish or a pallet stop.'};
   if(L.obst.has(tk))return {ok:false,why:'An obstacle occupies the target cell.'};
+  if(L.hazard.has(tk))return {ok:false,why:'A tile sensor reports an obstacle in the target cell.',cls:'risk'};
   if(v.kind==='unknown')return {ok:false,why:'Sensor unknown. Deploy is blocked until it reports again.'};
   if(v.stale)return {ok:false,why:'Sensor data is stale ('+Math.round(v.age/1000)+' s old). Deploy is blocked until it updates.'};
   if(v.s.status==='RISK')return {ok:false,why:'Risk: obstacle within 0.6 m. Deploy is blocked.',cls:'risk'};
@@ -584,10 +588,10 @@ function walls(cx,cy,r,h,cam,pre){
 function shadowOff(h,cam){var d=h*(0.3+0.7*cam.lift)*0.55;return {x:-SUN.x*d,y:-SUN.y*d};}
 function shadowHex(cx,cy,r,h,cam){var d=shadowOff(h,cam);return '<polygon points="'+ptsStr(projHex(cx+d.x,cy+d.y,r,0,cam))+'"/>';}
 // traffic drum, the obstacle marker crews already know from the roadside
-function drumSVG(cx,cy,cam){
+function drumSVG(cx,cy,cam,extra){
   var b=P3(cx,cy,0,cam),r=DRUM_R*V.s,ry=r*cam.k,h=DRUM_H*V.s*cam.lift,top=b.y-h;
   var band=function(y1,y2){return 'M'+f1(b.x-r)+','+f1(y1)+'L'+f1(b.x-r)+','+f1(y2)+'A'+f1(r)+','+f1(ry)+' 0 0 0 '+f1(b.x+r)+','+f1(y2)+'L'+f1(b.x+r)+','+f1(y1)+'A'+f1(r)+','+f1(ry)+' 0 0 1 '+f1(b.x-r)+','+f1(y1)+'Z';};
-  var o='<g class="drum" aria-hidden="true">';
+  var o='<g class="drum'+(extra?' '+extra:'')+'" aria-hidden="true">';
   if(h>0.5){
     o+='<path class="drum-body" d="'+band(top,b.y)+'"/><path class="drum-band" d="'+band(top+h*0.2,top+h*0.36)+'"/><path class="drum-band" d="'+band(top+h*0.54,top+h*0.7)+'"/><path fill="url(#cyl)" d="'+band(top,b.y)+'"/>';
   }
@@ -626,7 +630,9 @@ function renderMap(){
     ground+='<polygon class="cell" points="'+ptsStr(projHex(p.x,p.y,HS-1.2,0,cam))+'"/>';
     paint+='<polygon class="grid" points="'+ptsStr(projHex(p.x,p.y,HS-1.2,0,cam))+'"/>';
     if(L.obst.has(k))paint+='<polygon class="keepout" points="'+ptsStr(projHex(p.x,p.y,HS-3,0,cam))+'"/>';
-    if(!built.has(k)&&!padCells.has(k)&&!L.obst.has(k)){
+    var hz=L.hazard.has(k)&&!L.obst.has(k);
+    if(hz)paint+='<polygon class="keepout reported" points="'+ptsStr(projHex(p.x,p.y,HS-3,0,cam))+'"/>';
+    if(!built.has(k)&&!padCells.has(k)&&!L.obst.has(k)&&!hz){
       var g=P3(p.x,p.y,0,cam);
       marks+='<text class="coord" x="'+f1(g.x)+'" y="'+f1(g.y+11*V.s*cam.k)+'">('+c[0]+','+c[1]+')</text>';
     }
@@ -634,6 +640,8 @@ function renderMap(){
       var d=shadowOff(DRUM_H,cam),sp=P3(p.x+d.x,p.y+d.y,0,cam);
       shadows+='<ellipse cx="'+f1(sp.x)+'" cy="'+f1(sp.y)+'" rx="'+f1(DRUM_R*V.s)+'" ry="'+f1(DRUM_R*V.s*cam.k)+'"/>';
       objs.push({y:baseY(p.x,p.y),h:drumSVG(p.x,p.y,cam)});
+    }else if(hz){
+      objs.push({y:baseY(p.x,p.y),h:drumSVG(p.x,p.y,cam,'reported')});
     }
   });
   // planned route: painted line on the ground, dots where tiles are still missing
@@ -677,7 +685,7 @@ function renderMap(){
     var tq=sel.q+DIRS[S.ui.selSide][0],tr=sel.r+DIRS[S.ui.selSide][1],tk=K(tq,tr);
     if(L.cells.has(tk)&&!built.has(tk)&&!pend[tk]&&tk!==nextKey){
       var tp=px(tq,tr);
-      objs.push({y:baseY(tp.x,tp.y),h:ghost3(tq,tr,(L.obst.has(tk)||L.reserved.has(tk))?'bad':'','',cam,zf)});
+      objs.push({y:baseY(tp.x,tp.y),h:ghost3(tq,tr,(L.obst.has(tk)||L.hazard.has(tk)||L.reserved.has(tk))?'bad':'','',cam,zf)});
     }
   }
   // tiles: raised modules, top plate colored by the worst side
@@ -1029,7 +1037,7 @@ function nextStep(){
   if(SOURCE.live){
     var nt=S.tiles.size;
     return {kind:'monitor',title:nt?'Monitoring '+nt+(nt===1?' tile':' tiles')+' from the Kastor server':'Connected. No tiles reported yet',
-      text:(nt?(LIVE.updatesOk?'Side status, battery and state refresh every second. ':'The server is sending positions only, so side status shows as unknown. '):'Tiles appear once they report to the server. ')+'Read-only until the server accepts commands.'};
+      text:(nt?(LIVE.updatesOk?'Side status, battery and state refresh every second. ':'The server is sending positions only, so side status shows as unknown. '):'Tiles appear once they report to the server. ')+(LIVE.planError?'Site plan not loaded: '+LIVE.planError+'. ':S.layout.planWaiting?'The site plan appears once tile '+LIVE.plan.anchor.tile_id+' reports. ':'')+'Read-only until the server accepts commands.'};
   }
   if(st.complete)return {kind:'done',title:'Route complete',text:'Finished in '+mmss(st.elapsed)+' with '+st.used+' tiles, '+st.wrong+' off route.'};
   if(st.paused)return {kind:'paused',title:'Mission stopped',text:'Everything is holding still. Resume when the work zone is safe.'};
@@ -1097,11 +1105,12 @@ function renderProgress(){
   var counts={RISK:0,CAUTION:0,UNKNOWN:0,STALE:0};
   S.tiles.forEach(function(t){tileEff(t).sides.forEach(function(v){if(v.eff&&counts[v.eff]!==undefined)counts[v.eff]++;});});
   var stat='';
+  if(S.layout.hazards.length){var nh=S.layout.hazards.length,h0=S.layout.hazards[0];stat+='<button class="pg-stat s-risk" data-act="flycell" data-q="'+h0.q+'" data-r="'+h0.r+'">'+ico('RISK',14)+nh+' reported '+(nh===1?'obstacle':'obstacles')+'</button>';}
   ['RISK','CAUTION','UNKNOWN','STALE'].forEach(function(k){
     if(counts[k])stat+='<button class="pg-stat s-'+CLS[k]+'" data-act="status" data-f="'+k+'">'+ico(k,14)+counts[k]+' '+LABEL[k].toLowerCase()+'</button>';
   });
   if(!rs.list.length){
-    setHTML($('progress'),'<span class="pg-text"><b>'+S.tiles.size+'</b> '+(S.tiles.size===1?'tile':'tiles')+' reporting · no planned route from the server</span>'+stat);
+    setHTML($('progress'),'<span class="pg-text"><b>'+S.tiles.size+'</b> '+(S.tiles.size===1?'tile':'tiles')+' reporting · '+(S.layout.planWaiting?'site plan waits for tile '+esc(LIVE.plan.anchor.tile_id):'no planned route')+'</span>'+stat);
     return;
   }
   var left=rs.list.length-rs.done;
@@ -1128,7 +1137,7 @@ function renderMinimap(){
   document.body.classList.toggle('zoomed',V.s>1.15);
   if(!S.layout||!el.offsetParent){return;}
   var L=S.layout,b=L.bounds,o='<svg viewBox="'+f1(b.x)+' '+f1(b.y)+' '+f1(b.w)+' '+f1(b.h)+'" aria-hidden="true">';
-  L.list.forEach(function(c){var p=px(c[0],c[1]),k=K(c[0],c[1]);o+='<polygon class="mm-cell'+(L.obst.has(k)?' obst':'')+'" points="'+hexPts(p.x,p.y,HS-2)+'"/>';});
+  L.list.forEach(function(c){var p=px(c[0],c[1]),k=K(c[0],c[1]);o+='<polygon class="mm-cell'+(L.obst.has(k)||L.hazard.has(k)?' obst':'')+'" points="'+hexPts(p.x,p.y,HS-2)+'"/>';});
   o+='<polyline class="mm-route" points="'+L.routeList.map(function(c){var p=px(c[0],c[1]);return f1(p.x)+','+f1(p.y);}).join(' ')+'"/>';
   Object.keys(L.pads).forEach(function(n){var p=px(L.pads[n][0],L.pads[n][1]);o+='<polygon class="mm-pad" points="'+hexPts(p.x,p.y,HS-6)+'"/>';});
   S.tiles.forEach(function(t){var p=px(t.q,t.r);o+='<polygon class="mm-tile t-'+CLS[tileEff(t).worst]+'" points="'+hexPts(p.x,p.y,HS-3)+'"/>';});
@@ -1637,13 +1646,21 @@ $('fFix').addEventListener('click',function(){fault(null);});
 /* ================= live data from the Kastor server ================= */
 // Poll /getside (membership and positions) and /update (side risk, battery, state) once a second.
 // If /update fails, keep showing positions and retry it every 15 s.
-var LIVE={client:null,store:new Map(),fails:0,connectedAt:0,updatesOk:null,updatesRetryAt:0,lastError:'',seq:0,count:-1,timer:0};
+var LIVE={client:null,store:new Map(),plan:null,planError:'',fails:0,connectedAt:0,updatesOk:null,updatesRetryAt:0,lastError:'',seq:0,count:-1,timer:0};
 var LIVE_POLL_MS=1000;
 function startLive(){
   LIVE.client=new KastorClient(SOURCE.server);
   S.connection='resyncing';
   log('net','Connecting to the Kastor server at '+SOURCE.server);
-  livePoll();
+  if(!SOURCE.plan){livePoll();return;}
+  loadSitePlan(SOURCE.plan).then(function(plan){
+    LIVE.plan=plan;
+    log('net','Site plan loaded from '+SOURCE.plan+': '+plan.obstacles.length+' obstacles, '+plan.route.length+' route cells'+(plan.anchor?', anchored to tile '+plan.anchor.tile_id:''));
+  }).catch(function(e){
+    LIVE.planError=e.message;
+    log('gap','Site plan not loaded: '+e.message);
+    toast({kind:'warn',title:'Site plan not loaded',text:e.message+'. Showing obstacles reported by the tiles only.',sticky:true,key:'kastor-plan'});
+  }).then(livePoll);
 }
 async function livePoll(){
   try{
@@ -1665,7 +1682,7 @@ async function livePoll(){
     var tiles=toConsoleTiles(LIVE.store);
     if(!LIVE.connectedAt)LIVE.connectedAt=Date.now();
     S.lastMsgAt=Date.now();
-    applySnapshot({type:'snapshot',seq:++LIVE.seq,layout:layoutAround(tiles),tiles:tiles,
+    applySnapshot({type:'snapshot',seq:++LIVE.seq,layout:layoutAround(tiles,2,LIVE.plan,reportedHazards(LIVE.store)),tiles:tiles,
       stats:{live:true,elapsed:0,paused:false,complete:false,used:tiles.length,total:null,wrong:null},requests:[]},false,tiles.length===LIVE.count);
     if(tiles.length!==LIVE.count)log('rx',tiles.length+(tiles.length===1?' tile':' tiles')+' reported by the server');
     LIVE.count=tiles.length;
@@ -1681,11 +1698,12 @@ async function livePoll(){
 // settings: choose the data source (reloads so only one source ever runs)
 $('srcSelect').value=SOURCE.live?'kastor':'sim';
 $('srvUrl').value=SOURCE.server;
-$('srvRow').hidden=!SOURCE.live;
-$('srcSelect').addEventListener('change',function(){$('srvRow').hidden=$('srcSelect').value!=='kastor';});
+$('planUrl').value=SOURCE.plan;
+$('srvRow').hidden=$('planRow').hidden=!SOURCE.live;
+$('srcSelect').addEventListener('change',function(){$('srvRow').hidden=$('planRow').hidden=$('srcSelect').value!=='kastor';});
 $('btnSrcApply').addEventListener('click',function(){
-  var src=$('srcSelect').value,url=$('srvUrl').value.trim()||'/kastor';
-  location.search='?source='+src+(src==='kastor'?'&server='+encodeURIComponent(url):'');
+  var src=$('srcSelect').value,url=$('srvUrl').value.trim()||'/kastor',plan=$('planUrl').value.trim();
+  location.search='?source='+src+(src==='kastor'?'&server='+encodeURIComponent(url)+'&plan='+encodeURIComponent(plan):'');
 });
 $('btnRasp').addEventListener('click',function(){
   if(!LIVE.client)return;

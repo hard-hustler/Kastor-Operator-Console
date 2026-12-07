@@ -123,15 +123,127 @@ export function toConsoleTiles(store) {
   return out;
 }
 
-/** The server sends no site plan: draw a hexagonal work area around the tiles, with no route or obstacles. */
-export function layoutAround(tiles, margin = 2) {
+/**
+ * Obstacles the tiles themselves report: a side reading BLOCKED or RISK means something sits within
+ * 0.6 m of that side, so the empty cell next to it is marked as a reported hazard. Cells that hold a
+ * tile are skipped (that side is joined, not blocked).
+ * Returns [{ q, r, reports: [{ tile_id, side, state }] }], one entry per cell.
+ */
+export function reportedHazards(store) {
+  const byCell = new Map(), filled = new Set();
+  for (const raw of store.values()) {
+    const pos = gridPos(raw);
+    if (pos) filled.add(key(pos[0], pos[1]));
+  }
+  for (const raw of store.values()) {
+    const pos = gridPos(raw);
+    if (!pos || !Array.isArray(raw.risk)) continue;
+    for (let i = 0; i < 6; i++) {
+      const state = present(raw.risk[i]) ? String(raw.risk[i]).trim().toUpperCase() : null;
+      if (state !== 'BLOCKED' && state !== 'RISK') continue;
+      const side = localToGridSide(i, raw.orientation);
+      const q = pos[0] + DIRS[side][0], r = pos[1] + DIRS[side][1], k = key(q, r);
+      if (filled.has(k)) continue;
+      if (!byCell.has(k)) byCell.set(k, { q, r, reports: [] });
+      byCell.get(k).reports.push({ tile_id: String(raw.tile_id), side, state });
+    }
+  }
+  return Array.from(byCell.values());
+}
+
+/* ---------- site plan file ---------- */
+
+function cell(value, what) {
+  if (!Array.isArray(value) || value.length !== 2 || !value.every((n) => Number.isInteger(n))) {
+    throw new Error(what + ' must be [q, r] with whole numbers, got ' + JSON.stringify(value));
+  }
+  return [value[0], value[1]];
+}
+function cellList(value, what) {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) throw new Error(what + ' must be a list of [q, r] cells');
+  return value.map((c, i) => cell(c, what + '[' + i + ']'));
+}
+
+/**
+ * Check a site plan and return it in a fixed shape. Format (all cells are axial [q, r], the same
+ * grid as the server's grid_pos):
+ *   { "anchor": { "tile_id": "0", "at": [0, 0] },   optional, see planOffset()
+ *     "obstacles": [[q, r], ...], "route": [[q, r], ...], "pads": { "S": [q, r], "F": [q, r], "P1": [q, r] } }
+ * Throws an Error that says what is wrong, so the console can show it.
+ */
+export function parseSitePlan(json) {
+  if (!json || typeof json !== 'object' || Array.isArray(json)) throw new Error('the plan must be a JSON object');
+  const plan = {
+    name: typeof json.name === 'string' ? json.name : '',
+    anchor: null,
+    obstacles: cellList(json.obstacles, 'obstacles'),
+    route: cellList(json.route, 'route'),
+    pads: {}
+  };
+  if (json.pads !== undefined) {
+    if (!json.pads || typeof json.pads !== 'object' || Array.isArray(json.pads)) throw new Error('pads must be an object such as {"S": [q, r]}');
+    for (const name of Object.keys(json.pads)) plan.pads[name] = cell(json.pads[name], 'pads.' + name);
+  }
+  if (json.anchor !== undefined) {
+    const a = json.anchor;
+    if (!a || !present(a.tile_id)) throw new Error('anchor needs a tile_id');
+    plan.anchor = { tile_id: String(a.tile_id), at: cell(a.at, 'anchor.at') };
+  }
+  return plan;
+}
+
+export async function loadSitePlan(url) {
+  const res = await fetch(url, { cache: 'no-store' });
+  if (!res.ok) throw new Error(url + ' returned HTTP ' + res.status);
+  let json;
+  try { json = await res.json(); } catch { throw new Error(url + ' is not valid JSON'); }
+  return parseSitePlan(json);
+}
+
+/**
+ * kast.py re-centres its grid on the average tile position after every report, so server
+ * coordinates move as tiles are added. A plan with an anchor stays put: the anchor tile is
+ * placed at `anchor.at` in plan coordinates, and the whole plan moves with it.
+ * Returns the [dq, dr] to add to plan cells, or null when the anchor tile has not reported yet.
+ */
+export function planOffset(plan, tiles) {
+  if (!plan || !plan.anchor) return [0, 0];
+  const t = tiles.find((x) => String(x.tile_id) === plan.anchor.tile_id);
+  return t ? [t.q - plan.anchor.at[0], t.r - plan.anchor.at[1]] : null;
+}
+
+/**
+ * Work area for live mode: a hexagonal area around the tiles, plus the site plan (if any) moved
+ * into the server's grid, plus obstacles the tiles report.
+ */
+export function layoutAround(tiles, margin = 2, plan = null, hazards = []) {
+  const offset = planOffset(plan, tiles);
+  const move = (c) => [c[0] + offset[0], c[1] + offset[1]];
+  const usePlan = plan && offset;
+  const obstacles = usePlan ? plan.obstacles.map(move) : [];
+  const route = usePlan ? plan.route.map(move) : [];
+  const pads = {};
+  if (usePlan) for (const n of Object.keys(plan.pads)) pads[n] = move(plan.pads[n]);
+  const hazardCells = hazards.map((h) => [h.q, h.r]);
+
+  const all = tiles.map((t) => [t.q, t.r]).concat(obstacles, route, Object.values(pads), hazardCells);
+  // centre the area on everything drawn, since the server's grid origin moves
+  let cq = 0, cr = 0;
+  if (all.length) {
+    cq = Math.round(all.reduce((s, c) => s + c[0], 0) / all.length);
+    cr = Math.round(all.reduce((s, c) => s + c[1], 0) / all.length);
+  }
   let radius = 0;
-  for (const t of tiles) radius = Math.max(radius, (Math.abs(t.q) + Math.abs(t.r) + Math.abs(-t.q - t.r)) / 2);
+  for (const [q, r] of all) {
+    const dq = q - cq, dr = r - cr;
+    radius = Math.max(radius, (Math.abs(dq) + Math.abs(dr) + Math.abs(-dq - dr)) / 2);
+  }
   const R = Math.max(2, radius + margin), cells = [];
   for (let q = -R; q <= R; q++) {
-    for (let r = Math.max(-R, -q - R); r <= Math.min(R, -q + R); r++) cells.push([q, r]);
+    for (let r = Math.max(-R, -q - R); r <= Math.min(R, -q + R); r++) cells.push([q + cq, r + cr]);
   }
-  return { cells, obstacles: [], pads: {}, route: [], start: [] };
+  return { cells, obstacles, hazards, pads, route, start: [], planWaiting: !!(plan && !offset) };
 }
 
 export class KastorClient {

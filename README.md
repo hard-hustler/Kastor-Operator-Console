@@ -16,7 +16,7 @@ Open `http://localhost:8080`. The built-in mock server drives the map, so everyt
 python3 tools/kastor_proxy.py --kastor http://127.0.0.1:5000
 ```
 
-Open `http://localhost:8080/?source=kastor`. Details, field mapping and known server issues: [docs/kastor-server-integration.md](docs/kastor-server-integration.md).
+Open `http://localhost:8080/?source=kastor`. Obstacles come from the tiles' own sensors and, optionally, a site plan file: add `&plan=site-plan.example.json` to try the example. Details, field mapping and known server issues: [docs/kastor-server-integration.md](docs/kastor-server-integration.md).
 
 ## Code map
 

@@ -103,6 +103,7 @@
         <li><svg class="lg-sym" viewBox="0 0 30 22" aria-hidden="true"><path d="M2 15h26" class="lg-route"/><path d="M13 11.5l3.5 3.5-3.5 3.5" class="lg-arrow"/></svg>Planned route</li>
         <li><svg class="lg-sym" viewBox="0 0 30 22" aria-hidden="true"><path d="M3.5 11l5.5-9.5h12l5.5 9.5-5.5 9.5H9z" class="lg-next"/></svg>Next tile to place</li>
         <li><svg class="lg-sym" viewBox="0 0 30 22" aria-hidden="true"><path d="M3.5 11l5.5-9.5h12l5.5 9.5-5.5 9.5H9z" class="lg-keepout"/><circle cx="15" cy="11" r="3.6" class="lg-drum"/></svg>Obstacle and keep-out zone</li>
+        <li><svg class="lg-sym" viewBox="0 0 30 22" aria-hidden="true"><path d="M3.5 11l5.5-9.5h12l5.5 9.5-5.5 9.5H9z" class="lg-keepout lg-reported"/><circle cx="15" cy="11" r="3.6" class="lg-drum lg-reported"/></svg>Obstacle reported by a tile sensor</li>
         <li><svg class="lg-sym" viewBox="0 0 30 22" aria-hidden="true"><path d="M3.5 11l5.5-9.5h12l5.5 9.5-5.5 9.5H9z" class="lg-pad"/></svg>Start / finish</li>
         <li><svg class="lg-sym" viewBox="0 0 30 22" aria-hidden="true"><path d="M3.5 11l5.5-9.5h12l5.5 9.5-5.5 9.5H9z" class="lg-pallet"/></svg>Pallet stop</li>
       </ul>
@@ -125,6 +126,10 @@
       <div class="set-row" id="srvRow" hidden>
         <label for="srvUrl">Server</label>
         <input id="srvUrl" type="text" inputmode="url" spellcheck="false" placeholder="/kastor">
+      </div>
+      <div class="set-row" id="planRow" hidden>
+        <label for="planUrl">Site plan</label>
+        <input id="planUrl" type="text" inputmode="url" spellcheck="false" placeholder="none, e.g. site-plan.example.json">
       </div>
       <div class="set-row"><span>Alert sounds</span><button id="btnSound" class="btn" aria-pressed="true">On</button></div>
       <div class="set-row"><span>Display size</span>
