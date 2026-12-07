@@ -1,4 +1,5 @@
 import { normalizeTileTelemetry } from './telemetry.js';
+import { KastorClient, applySideList, applyUpdates, toConsoleTiles, layoutAround, reportedHazards, loadSitePlan } from './kastor-source.js';
 
 (function(){
 'use strict';
@@ -27,6 +28,21 @@ var BOARD=toSet(WORLD.cells),OBST=toSet(WORLD.obstacles),ROUTE=toSet(WORLD.route
 var RESERVED=toSet(Object.keys(WORLD.pads).map(function(k){return WORLD.pads[k];}));
  
 /* ================= console state ================= */
+/* ================= data source: built-in simulator or the Kastor server ================= */
+var SOURCE=(function(){
+  var p=new URLSearchParams(location.search),src=p.get('source'),srv=p.get('server'),plan=p.get('plan');
+  try{
+    if(src)localStorage.setItem('kastor-source',src);
+    if(srv!==null)localStorage.setItem('kastor-server',srv);
+    if(plan!==null)localStorage.setItem('kastor-plan',plan);
+    src=src||localStorage.getItem('kastor-source');
+    srv=srv!==null?srv:localStorage.getItem('kastor-server');
+    plan=plan!==null?plan:localStorage.getItem('kastor-plan');
+  }catch(e){}
+  // '/kastor' is the path tools/kastor_proxy.py forwards to the Flask server (same origin, no CORS needed).
+  // plan: optional site plan file (obstacles, route, pads) for live mode, since the server sends none.
+  return {live:src==='kastor',server:srv||'/kastor',plan:(plan||'').trim()};
+})();
 var S={
   connection:'resyncing',      // live | offline | resyncing
   lastSeq:0,layout:null,tiles:new Map(),stats:null,statsAt:0,
@@ -285,7 +301,7 @@ function applyMsg(msg){
   invalidate();
 }
 function buildLayout(l){
-  var L={list:l.cells,cells:toSet(l.cells),obst:toSet(l.obstacles),route:toSet(l.route),routeList:l.route,pads:l.pads,reserved:toSet(Object.keys(l.pads).map(function(k){return l.pads[k];}))};
+  var L={list:l.cells,cells:toSet(l.cells),obst:toSet(l.obstacles),hazards:l.hazards||[],hazard:toSet((l.hazards||[]).map(function(h){return [h.q,h.r];})),planWaiting:!!l.planWaiting,route:toSet(l.route),routeList:l.route,pads:l.pads,reserved:toSet(Object.keys(l.pads).map(function(k){return l.pads[k];}))};
   var xs=[],ys=[];
   l.cells.forEach(function(c){var p=px(c[0],c[1]);xs.push(p.x);ys.push(p.y);});
   var pad=HS*1.15;
@@ -293,7 +309,7 @@ function buildLayout(l){
   void pad;
   return L;
 }
-function applySnapshot(snap,outage){
+function applySnapshot(snap,outage,quiet){
   S.layout=buildLayout(snap.layout);
   S.tiles=new Map();snap.tiles.forEach(function(t){var tile=normalizeTileTelemetry(t);S.tiles.set(tile.id,tile);});
   S.stats=snap.stats;S.statsAt=Date.now();S.lastSeq=snap.seq;
@@ -304,7 +320,7 @@ function applySnapshot(snap,outage){
     S.ui.selSide=pickDefaultSide(S.tiles.get(S.ui.selTile));
   }
   drain();
-  log('rx','Snapshot #'+snap.seq+' applied ('+snap.tiles.length+' tiles)');
+  if(!quiet)log('rx','Snapshot #'+snap.seq+' applied ('+snap.tiles.length+' tiles)');
   invalidate();
 }
 function reconcile(list,outage){
@@ -430,6 +446,7 @@ function cellChecks(tile,i){
   if(!L.cells.has(tk))return {ok:false,why:'This side faces outside the working area.'};
   if(L.reserved.has(tk))return {ok:false,why:'That cell is reserved for the start, finish or a pallet stop.'};
   if(L.obst.has(tk))return {ok:false,why:'An obstacle occupies the target cell.'};
+  if(L.hazard.has(tk))return {ok:false,why:'A tile sensor reports an obstacle in the target cell.',cls:'risk'};
   if(v.kind==='unknown')return {ok:false,why:'Sensor unknown. Deploy is blocked until it reports again.'};
   if(v.stale)return {ok:false,why:'Sensor data is stale ('+Math.round(v.age/1000)+' s old). Deploy is blocked until it updates.'};
   if(v.s.status==='RISK')return {ok:false,why:'Risk: obstacle within 0.6 m. Deploy is blocked.',cls:'risk'};
@@ -440,6 +457,10 @@ function pendingFor(tileId,side){
 }
 function deployState(tile,i){
   if(S.connection!=='live')return {ok:false,why:'Offline. Commands are disabled until the link is back.',label:'Offline'};
+  if(SOURCE.live){
+    var lc=cellChecks(tile,i);
+    return {ok:false,why:(lc.ok?'':lc.why+' ')+'Read-only: the Kastor server does not accept commands yet.',label:'Read-only',cls:lc.cls};
+  }
   var st=S.stats;
   if(st.complete)return {ok:false,why:'Route complete. Restart to run it again.',label:'Done'};
   if(st.paused)return {ok:false,why:'Paused. Resume to deploy.',label:'Paused'};
@@ -469,11 +490,12 @@ function setText(el,t){if(el.textContent!==t)el.textContent=t;}
  
 function renderConn(){
   var age=(Date.now()-S.lastMsgAt)/1000,cls='',txt='';
-  if(S.connection==='offline'){cls='bad';txt='Offline';}
-  else if(S.connection==='resyncing'){cls='warn';txt='Syncing with the server';}
-  else if(age>6){cls='bad';txt='No data for '+Math.round(age)+' s';}
-  else if(age>3){cls='warn';txt='Live, slow: last data '+age.toFixed(1)+' s ago';}
-  else{txt='Live, last data '+age.toFixed(1)+' s ago';}
+  var src=SOURCE.live?'Kastor server':'Simulator';
+  if(S.connection==='offline'){cls='bad';txt=SOURCE.live?'Kastor server unreachable':'Offline';}
+  else if(S.connection==='resyncing'){cls='warn';txt=SOURCE.live?'Connecting to the Kastor server':'Syncing with the server';}
+  else if(age>6){cls='bad';txt=src+': no data for '+Math.round(age)+' s';}
+  else if(age>3){cls='warn';txt=src+', slow: last data '+age.toFixed(1)+' s ago';}
+  else{txt=src+', last data '+age.toFixed(1)+' s ago';}
   var el=$('conn');el.className='conn '+cls;
   setHTML(el,'<span class="dot"></span><span>'+txt+'</span>');
 }
@@ -481,6 +503,10 @@ function renderMetrics(){
   var st=S.stats,frozen=S.connection!=='live'?' frozen':'';
   if(!st){setHTML($('metrics'),'');return;}
   var m=function(l,v){return '<div class="metric'+frozen+'"><div class="v">'+v+'</div><div class="l">'+l+'</div></div>';};
+  if(st.live){
+    setHTML($('metrics'),m('Connected',LIVE.connectedAt?mmss(Date.now()-LIVE.connectedAt):'—')+m('Tiles reporting',String(st.used))+m('Sensor data',LIVE.updatesOk?'Live':'Positions only'));
+    return;
+  }
   setHTML($('metrics'),m('Timer',mmss(elapsedNow()))+m('Tiles used',st.used+' of '+st.total)+m('Wrong position',st.wrong));
 }
 function renderBanner(){
@@ -562,10 +588,10 @@ function walls(cx,cy,r,h,cam,pre){
 function shadowOff(h,cam){var d=h*(0.3+0.7*cam.lift)*0.55;return {x:-SUN.x*d,y:-SUN.y*d};}
 function shadowHex(cx,cy,r,h,cam){var d=shadowOff(h,cam);return '<polygon points="'+ptsStr(projHex(cx+d.x,cy+d.y,r,0,cam))+'"/>';}
 // traffic drum, the obstacle marker crews already know from the roadside
-function drumSVG(cx,cy,cam){
+function drumSVG(cx,cy,cam,extra){
   var b=P3(cx,cy,0,cam),r=DRUM_R*V.s,ry=r*cam.k,h=DRUM_H*V.s*cam.lift,top=b.y-h;
   var band=function(y1,y2){return 'M'+f1(b.x-r)+','+f1(y1)+'L'+f1(b.x-r)+','+f1(y2)+'A'+f1(r)+','+f1(ry)+' 0 0 0 '+f1(b.x+r)+','+f1(y2)+'L'+f1(b.x+r)+','+f1(y1)+'A'+f1(r)+','+f1(ry)+' 0 0 1 '+f1(b.x-r)+','+f1(y1)+'Z';};
-  var o='<g class="drum" aria-hidden="true">';
+  var o='<g class="drum'+(extra?' '+extra:'')+'" aria-hidden="true">';
   if(h>0.5){
     o+='<path class="drum-body" d="'+band(top,b.y)+'"/><path class="drum-band" d="'+band(top+h*0.2,top+h*0.36)+'"/><path class="drum-band" d="'+band(top+h*0.54,top+h*0.7)+'"/><path fill="url(#cyl)" d="'+band(top,b.y)+'"/>';
   }
@@ -604,7 +630,9 @@ function renderMap(){
     ground+='<polygon class="cell" points="'+ptsStr(projHex(p.x,p.y,HS-1.2,0,cam))+'"/>';
     paint+='<polygon class="grid" points="'+ptsStr(projHex(p.x,p.y,HS-1.2,0,cam))+'"/>';
     if(L.obst.has(k))paint+='<polygon class="keepout" points="'+ptsStr(projHex(p.x,p.y,HS-3,0,cam))+'"/>';
-    if(!built.has(k)&&!padCells.has(k)&&!L.obst.has(k)){
+    var hz=L.hazard.has(k)&&!L.obst.has(k);
+    if(hz)paint+='<polygon class="keepout reported" points="'+ptsStr(projHex(p.x,p.y,HS-3,0,cam))+'"/>';
+    if(!built.has(k)&&!padCells.has(k)&&!L.obst.has(k)&&!hz){
       var g=P3(p.x,p.y,0,cam);
       marks+='<text class="coord" x="'+f1(g.x)+'" y="'+f1(g.y+11*V.s*cam.k)+'">('+c[0]+','+c[1]+')</text>';
     }
@@ -612,6 +640,8 @@ function renderMap(){
       var d=shadowOff(DRUM_H,cam),sp=P3(p.x+d.x,p.y+d.y,0,cam);
       shadows+='<ellipse cx="'+f1(sp.x)+'" cy="'+f1(sp.y)+'" rx="'+f1(DRUM_R*V.s)+'" ry="'+f1(DRUM_R*V.s*cam.k)+'"/>';
       objs.push({y:baseY(p.x,p.y),h:drumSVG(p.x,p.y,cam)});
+    }else if(hz){
+      objs.push({y:baseY(p.x,p.y),h:drumSVG(p.x,p.y,cam,'reported')});
     }
   });
   // planned route: painted line on the ground, dots where tiles are still missing
@@ -655,13 +685,13 @@ function renderMap(){
     var tq=sel.q+DIRS[S.ui.selSide][0],tr=sel.r+DIRS[S.ui.selSide][1],tk=K(tq,tr);
     if(L.cells.has(tk)&&!built.has(tk)&&!pend[tk]&&tk!==nextKey){
       var tp=px(tq,tr);
-      objs.push({y:baseY(tp.x,tp.y),h:ghost3(tq,tr,(L.obst.has(tk)||L.reserved.has(tk))?'bad':'','',cam,zf)});
+      objs.push({y:baseY(tp.x,tp.y),h:ghost3(tq,tr,(L.obst.has(tk)||L.hazard.has(tk)||L.reserved.has(tk))?'bad':'','',cam,zf)});
     }
   }
   // tiles: raised modules, top plate colored by the worst side
   S.tiles.forEach(function(t){
     var te=tileEff(t),p=px(t.q,t.r),cls=CLS[te.worst],r=HS-3;
-    var wrong=!L.route.has(K(t.q,t.r));
+    var wrong=L.routeList.length>0&&!L.route.has(K(t.q,t.r));
     var dim=S.ui.filter&&!te.sides.some(function(v){return v.eff===S.ui.filter;});
     var isNew=S.justAdded[t.id]&&Date.now()-S.justAdded[t.id]<900;
     var ct=P3(p.x,p.y,HT,cam);
@@ -1004,6 +1034,11 @@ function nextStep(){
   var st=S.stats;
   if(!S.layout||!st)return {kind:'wait',title:'Connecting to the site…',text:'The layout appears once the first snapshot arrives.'};
   if(S.connection!=='live')return {kind:'offline',title:'Offline',text:'Showing the last confirmed state. Commands are disabled until the link is back.'};
+  if(SOURCE.live){
+    var nt=S.tiles.size;
+    return {kind:'monitor',title:nt?'Monitoring '+nt+(nt===1?' tile':' tiles')+' from the Kastor server':'Connected. No tiles reported yet',
+      text:(nt?(LIVE.updatesOk?'Side status, battery and state refresh every second. ':'The server is sending positions only, so side status shows as unknown. '):'Tiles appear once they report to the server. ')+(LIVE.planError?'Site plan not loaded: '+LIVE.planError+'. ':S.layout.planWaiting?'The site plan appears once tile '+LIVE.plan.anchor.tile_id+' reports. ':'')+'Read-only until the server accepts commands.'};
+  }
   if(st.complete)return {kind:'done',title:'Route complete',text:'Finished in '+mmss(st.elapsed)+' with '+st.used+' tiles, '+st.wrong+' off route.'};
   if(st.paused)return {kind:'paused',title:'Mission stopped',text:'Everything is holding still. Resume when the work zone is safe.'};
   var pend=S.reqs.find(function(r){return r.kind==='deploy'&&rankOf(r.status)<3&&r.status!=='lost';});
@@ -1028,8 +1063,8 @@ function nextStep(){
 }
 function renderGuide(){
   var n=S.next||{kind:'wait',title:'',text:''},o='';
-  var cls={go:'g-go',blocked:'g-blocked',working:'g-working',paused:'g-paused',offline:'g-offline',done:'g-done',stuck:'g-blocked',wait:'g-wait'}[n.kind];
-  o+='<div class="g-body"><span class="g-eyebrow">'+(n.step?esc(n.step)+' · ':'')+({go:'Next step',blocked:'Next step blocked',working:'Working',paused:'Stopped',offline:'No connection',done:'Done',stuck:'Next step',wait:'Starting'}[n.kind])+'</span>';
+  var cls={go:'g-go',blocked:'g-blocked',working:'g-working',paused:'g-paused',offline:'g-offline',done:'g-done',stuck:'g-blocked',wait:'g-wait',monitor:'g-working'}[n.kind];
+  o+='<div class="g-body"><span class="g-eyebrow">'+(n.step?esc(n.step)+' · ':'')+({go:'Next step',blocked:'Next step blocked',working:'Working',paused:'Stopped',offline:'No connection',done:'Done',stuck:'Next step',wait:'Starting',monitor:'Live data'}[n.kind])+'</span>';
   o+='<strong class="g-title">'+esc(n.title)+'</strong><span class="g-text'+(n.ds&&n.ds.cls==='caution'?' caution':'')+'">'+esc(n.text)+'</span>';
   if(n.kind==='working'){
     var st=n.req.status==='sending'?1:n.req.status==='accepted'?2:3,bars='';
@@ -1053,6 +1088,7 @@ function renderGuide(){
 function renderStop(){
   var st=S.stats,live=S.connection==='live',b=$('btnPause'),paused=st&&st.paused;
   b.disabled=!live||!st||st.complete;
+  if(SOURCE.live){b.disabled=true;b.title='Stop needs a command endpoint on the Kastor server';}
   b.classList.toggle('resume',!!paused);
   b.setAttribute('aria-label',paused?'Resume the mission':'Stop the mission');
   setHTML(b,paused?'<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.5v13l10.5-6.5z"/></svg><span>Resume</span>':'<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="1.5"/></svg><span>Stop</span>');
@@ -1069,9 +1105,14 @@ function renderProgress(){
   var counts={RISK:0,CAUTION:0,UNKNOWN:0,STALE:0};
   S.tiles.forEach(function(t){tileEff(t).sides.forEach(function(v){if(v.eff&&counts[v.eff]!==undefined)counts[v.eff]++;});});
   var stat='';
+  if(S.layout.hazards.length){var nh=S.layout.hazards.length,h0=S.layout.hazards[0];stat+='<button class="pg-stat s-risk" data-act="flycell" data-q="'+h0.q+'" data-r="'+h0.r+'">'+ico('RISK',14)+nh+' reported '+(nh===1?'obstacle':'obstacles')+'</button>';}
   ['RISK','CAUTION','UNKNOWN','STALE'].forEach(function(k){
     if(counts[k])stat+='<button class="pg-stat s-'+CLS[k]+'" data-act="status" data-f="'+k+'">'+ico(k,14)+counts[k]+' '+LABEL[k].toLowerCase()+'</button>';
   });
+  if(!rs.list.length){
+    setHTML($('progress'),'<span class="pg-text"><b>'+S.tiles.size+'</b> '+(S.tiles.size===1?'tile':'tiles')+' reporting · '+(S.layout.planWaiting?'site plan waits for tile '+esc(LIVE.plan.anchor.tile_id):'no planned route')+'</span>'+stat);
+    return;
+  }
   var left=rs.list.length-rs.done;
   var o='<span class="pg-end">START</span><div class="pg-track">'+segs+'</div><span class="pg-end">FINISH</span>';
   o+='<span class="pg-text"><b>'+rs.done+' of '+rs.list.length+'</b> placed · '+(left?left+' to go':'done')+(S.stats.wrong?' · '+S.stats.wrong+' off route':'')+'</span>'+stat;
@@ -1096,7 +1137,7 @@ function renderMinimap(){
   document.body.classList.toggle('zoomed',V.s>1.15);
   if(!S.layout||!el.offsetParent){return;}
   var L=S.layout,b=L.bounds,o='<svg viewBox="'+f1(b.x)+' '+f1(b.y)+' '+f1(b.w)+' '+f1(b.h)+'" aria-hidden="true">';
-  L.list.forEach(function(c){var p=px(c[0],c[1]),k=K(c[0],c[1]);o+='<polygon class="mm-cell'+(L.obst.has(k)?' obst':'')+'" points="'+hexPts(p.x,p.y,HS-2)+'"/>';});
+  L.list.forEach(function(c){var p=px(c[0],c[1]),k=K(c[0],c[1]);o+='<polygon class="mm-cell'+(L.obst.has(k)||L.hazard.has(k)?' obst':'')+'" points="'+hexPts(p.x,p.y,HS-2)+'"/>';});
   o+='<polyline class="mm-route" points="'+L.routeList.map(function(c){var p=px(c[0],c[1]);return f1(p.x)+','+f1(p.y);}).join(' ')+'"/>';
   Object.keys(L.pads).forEach(function(n){var p=px(L.pads[n][0],L.pads[n][1]);o+='<polygon class="mm-pad" points="'+hexPts(p.x,p.y,HS-6)+'"/>';});
   S.tiles.forEach(function(t){var p=px(t.q,t.r);o+='<polygon class="mm-tile t-'+CLS[tileEff(t).worst]+'" points="'+hexPts(p.x,p.y,HS-3)+'"/>';});
@@ -1279,7 +1320,8 @@ function renderTileList(){
   S.tiles.forEach(function(t){
     var te=tileEff(t);
     if(S.ui.filter&&!te.sides.some(function(v){return v.eff===S.ui.filter;}))return;
-    rows.push({t:t,te:te,bat:t.telemetry&&t.telemetry.batteryV,off:!L.route.has(K(t.q,t.r)),joined:te.sides.filter(function(v){return v.kind==='joined';}).length});
+    var tel=t.telemetry||{},bv=tel.batteryV,bp=tel.batteryPct;
+    rows.push({t:t,te:te,bat:bv!==null&&bv!==undefined?bv:bp,batTxt:bv!==null&&bv!==undefined?bv.toFixed(1)+' V':bp!==null&&bp!==undefined?Math.round(bp)+'%':'—',off:L.routeList.length>0&&!L.route.has(K(t.q,t.r)),joined:te.sides.filter(function(v){return v.kind==='joined';}).length});
   });
   var by=$('tileSort').value,num=function(id){return parseInt(String(id).replace(/\D/g,''),10)||0;};
   rows.sort(function(a,b){
@@ -1294,7 +1336,7 @@ function renderTileList(){
     return '<li><button class="trow s-'+CLS[w]+(S.ui.open&&S.ui.selTile===r.t.id?' sel':'')+'" data-act="listpick" data-tile="'+esc(r.t.id)+'">'+
       '<span class="tr-id">'+esc(r.t.id)+'<small>('+r.t.q+','+r.t.r+')</small></span>'+
       '<span class="tr-st">'+ico(w,18)+LABEL[w]+(bad>1?' <small>· '+bad+' sides</small>':'')+'</span>'+
-      '<span class="tr-meta"><span>'+(r.bat===null||r.bat===undefined?'—':r.bat.toFixed(1)+' V')+'</span><span>'+r.joined+'/6 joined</span>'+(r.off?'<span class="off">Off route</span>':'')+'</span></button></li>';
+      '<span class="tr-meta"><span>'+r.batTxt+'</span><span>'+r.joined+'/6 joined</span>'+(r.off?'<span class="off">Off route</span>':'')+'</span></button></li>';
   }).join('')+'</ul>');
 }
 
@@ -1428,13 +1470,16 @@ function diagnosticSubset(source,fields){
 function deviceStatusHTML(tile){
   var t=tile.telemetry||{},turn=t.turntable||{},diag=t.diagnostics||{};
   var status=turn.status||'UNKNOWN',fault=turn.fault||'UNKNOWN';
-  var battery=displayValue(t.batteryV,' V',1);
+  var noVolts=t.batteryV===null||t.batteryV===undefined;
+  var battery=noVolts&&t.batteryPct!==null&&t.batteryPct!==undefined?displayValue(t.batteryPct,'%',0):displayValue(t.batteryV,' V',1);
   var angle=displayValue(turn.angleDeg,'°',1);
   var edge=turn.currentEdge===null||turn.currentEdge===undefined?'—':String(turn.currentEdge);
   var o='<div class="device-status"><div class="device-grid">';
   o+='<div class="device-item"><span class="k">Battery</span><span class="v">'+battery+'</span></div>';
-  o+='<div class="device-item"><span class="k">Turntable</span><span class="v">'+esc(status.replace(/_/g,' '))+'</span></div>';
-  o+='<div class="device-item"><span class="k">Angle · edge</span><span class="v">'+angle+' · '+edge+'</span></div></div>';
+  if(t.tileState)o+='<div class="device-item"><span class="k">Tile state</span><span class="v">'+esc(String(t.tileState).replace(/_/g,' '))+'</span></div>';
+  else o+='<div class="device-item"><span class="k">Turntable</span><span class="v">'+esc(status.replace(/_/g,' '))+'</span></div>';
+  if(turn.angleDeg===null&&t.orientation!==null&&t.orientation!==undefined)o+='<div class="device-item"><span class="k">Orientation</span><span class="v">'+esc(String(t.orientation))+'</span></div></div>';
+  else o+='<div class="device-item"><span class="k">Angle · edge</span><span class="v">'+angle+' · '+edge+'</span></div></div>';
   if(fault!=='NONE'&&fault!=='UNKNOWN')o+='<div class="fault-alert" role="alert">Turntable fault: '+esc(fault.replace(/_/g,' '))+'</div>';
   // Only readings an operator in the field acts on: faults, power/air supply, and whether the
   // docks latched and lined up. Controller internals (gains, PWM, speeds, arm/conveyor, RAPID)
@@ -1448,6 +1493,7 @@ function deviceStatusHTML(tile){
     ['Dock alignment',compactTelemetry(diagnosticSubset(diag.dockSensors,[['range', ['bottomDockDistance','bottom_dock_distance_sensors']],['edge angle', ['relativeBottomEdgeAngle','relative_bottom_edge_angle']]]))]
   ];
   if(t.lowerBatteryV!==null&&t.lowerBatteryV!==undefined)rows.splice(1,0,['Lower battery',displayValue(t.lowerBatteryV,' V',1)]);
+  if(t.cargo)rows.push(['Cargo',t.cargo.length?esc(t.cargo.join(', ')):'None']);
   rows.forEach(function(row){o+='<dt>'+esc(row[0])+'</dt><dd>'+row[1]+'</dd>';});
   o+='</dl></details></div>';
   return o;
@@ -1503,6 +1549,10 @@ function renderBench(){
     h+='<li class="k-'+l.kind+'"><time>'+fmtTime(l.t)+'</time><span class="tag">'+tag+'</span><span>'+esc(l.text)+'</span></li>';
   });
   setHTML($('log'),h);
+  if(SOURCE.live){
+    setText($('liveInfo'),'Server: '+SOURCE.server+' · link: '+S.connection+' · tiles: '+S.tiles.size+' · /update: '+(LIVE.updatesOk===true?'working':LIVE.updatesOk===false?'failing, retried every 15 s':'not tried yet')+(LIVE.lastError?' · last error: '+LIVE.lastError:''));
+    return;
+  }
   setText($('btnNet'),net.connected?'Disconnect':'Reconnect');
   var tile=S.tiles.get(S.ui.selTile),f=tile?server.faults.get(tile.id+':'+S.ui.selSide):null,joined=tile&&sideView(tile,S.ui.selSide).kind==='joined';
   setText($('fNote'),tile?('Tile '+tile.id+', side '+(S.ui.selSide+1)+(joined?' is joined, so it has no sensor.':f?': sensor is '+(f==='freeze'?'frozen (data will go stale).':'dropped out (reports unknown).'):': sensor is healthy.')):'');
@@ -1593,10 +1643,84 @@ $('fFreeze').addEventListener('click',function(){fault('freeze');});
 $('fDrop').addEventListener('click',function(){fault('dropout');});
 $('fFix').addEventListener('click',function(){fault(null);});
  
+/* ================= live data from the Kastor server ================= */
+// Poll /getside (membership and positions) and /update (side risk, battery, state) once a second.
+// If /update fails, keep showing positions and retry it every 15 s.
+var LIVE={client:null,store:new Map(),plan:null,planError:'',fails:0,connectedAt:0,updatesOk:null,updatesRetryAt:0,lastError:'',seq:0,count:-1,timer:0};
+var LIVE_POLL_MS=1000;
+function startLive(){
+  LIVE.client=new KastorClient(SOURCE.server);
+  S.connection='resyncing';
+  log('net','Connecting to the Kastor server at '+SOURCE.server);
+  if(!SOURCE.plan){livePoll();return;}
+  loadSitePlan(SOURCE.plan).then(function(plan){
+    LIVE.plan=plan;
+    log('net','Site plan loaded from '+SOURCE.plan+': '+plan.obstacles.length+' obstacles, '+plan.route.length+' route cells'+(plan.anchor?', anchored to tile '+plan.anchor.tile_id:''));
+  }).catch(function(e){
+    LIVE.planError=e.message;
+    log('gap','Site plan not loaded: '+e.message);
+    toast({kind:'warn',title:'Site plan not loaded',text:e.message+'. Showing obstacles reported by the tiles only.',sticky:true,key:'kastor-plan'});
+  }).then(livePoll);
+}
+async function livePoll(){
+  try{
+    applySideList(LIVE.store,await LIVE.client.getSide());
+    if(Date.now()>=LIVE.updatesRetryAt){
+      try{
+        var ups=await LIVE.client.getUpdates();
+        applyUpdates(LIVE.store,Array.isArray(ups)&&Array.isArray(ups[0])?ups.flat():ups);
+        if(LIVE.updatesOk!==true){log('net','Receiving tile updates from /update');resolveToast('kastor-update');}
+        LIVE.updatesOk=true;
+      }catch(e){
+        if(LIVE.updatesOk!==false){
+          log('gap','/update failed ('+e.message+'). Showing positions only.');
+          toast({kind:'warn',title:'Sensor updates unavailable',text:'The Kastor server’s /update endpoint failed ('+e.message+'). Showing tile positions only.',sticky:true,key:'kastor-update'});
+        }
+        LIVE.updatesOk=false;LIVE.updatesRetryAt=Date.now()+15000;
+      }
+    }
+    var tiles=toConsoleTiles(LIVE.store);
+    if(!LIVE.connectedAt)LIVE.connectedAt=Date.now();
+    S.lastMsgAt=Date.now();
+    applySnapshot({type:'snapshot',seq:++LIVE.seq,layout:layoutAround(tiles,2,LIVE.plan,reportedHazards(LIVE.store)),tiles:tiles,
+      stats:{live:true,elapsed:0,paused:false,complete:false,used:tiles.length,total:null,wrong:null},requests:[]},false,tiles.length===LIVE.count);
+    if(tiles.length!==LIVE.count)log('rx',tiles.length+(tiles.length===1?' tile':' tiles')+' reported by the server');
+    LIVE.count=tiles.length;
+    if(S.connection!=='live'){S.connection='live';log('net','Connected to the Kastor server');}
+    LIVE.fails=0;LIVE.lastError='';
+  }catch(e){
+    LIVE.fails++;LIVE.lastError=e.message||String(e);
+    if(S.connection!=='offline'){S.connection='offline';S.offlineSince=Date.now();log('net','Kastor server unreachable: '+LIVE.lastError);}
+    invalidate();
+  }
+  LIVE.timer=setTimeout(livePoll,LIVE.fails?Math.min(10000,1000*Math.pow(2,LIVE.fails-1)):LIVE_POLL_MS);
+}
+// settings: choose the data source (reloads so only one source ever runs)
+$('srcSelect').value=SOURCE.live?'kastor':'sim';
+$('srvUrl').value=SOURCE.server;
+$('planUrl').value=SOURCE.plan;
+$('srvRow').hidden=$('planRow').hidden=!SOURCE.live;
+$('srcSelect').addEventListener('change',function(){$('srvRow').hidden=$('planRow').hidden=$('srcSelect').value!=='kastor';});
+$('btnSrcApply').addEventListener('click',function(){
+  var src=$('srcSelect').value,url=$('srvUrl').value.trim()||'/kastor',plan=$('planUrl').value.trim();
+  location.search='?source='+src+(src==='kastor'?'&server='+encodeURIComponent(url)+'&plan='+encodeURIComponent(plan):'');
+});
+$('btnRasp').addEventListener('click',function(){
+  if(!LIVE.client)return;
+  LIVE.client.simulateRasp().then(function(){log('tx','POST /rasp sent (simulated tiles reporting)');}).catch(function(e){log('net','POST /rasp failed: '+e.message);});
+});
+(function(){
+  var note=SOURCE.live?'KASTOR · Live data from the Kastor server ('+SOURCE.server+')':'KASTOR · Simulated data, not connected to hardware';
+  setText(document.querySelector('.attrib'),note);
+  setText(document.querySelector('#paneSettings .foot'),SOURCE.live?'Live, read-only data from the Kastor server at '+SOURCE.server+'.':'Simulated data from a mock server. This prototype is not connected to any hardware.');
+  document.querySelectorAll('.sim-only').forEach(function(el){el.hidden=SOURCE.live;});
+  document.querySelectorAll('.live-only').forEach(function(el){el.hidden=!SOURCE.live;});
+})();
+
 /* ================= boot ================= */
-setInterval(function(){server.tick();},800);
 setInterval(invalidate,400);
 renderAll();
-resync(true);
-window.__kastor={S:S,net:net,server:server};
+if(SOURCE.live){startLive();}
+else{setInterval(function(){server.tick();},800);resync(true);}
+window.__kastor={S:S,net:net,server:server,live:LIVE,source:SOURCE};
 })();

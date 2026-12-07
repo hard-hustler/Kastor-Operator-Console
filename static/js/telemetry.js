@@ -173,7 +173,12 @@ export function normalizeTileTelemetry(tile, now = Date.now()) {
   const telemetry = {
     tileId: firstDefined(raw, ['tile_id', 'tileId', 'id']) ?? '—',
     batteryV: finiteNumber(firstDefined(raw, ['battery_v', 'batteryV', 'battery_level'])),
+    // the Kastor server reports battery as a percentage
+    batteryPct: finiteNumber(firstDefined(raw, ['battery_pct', 'battery_percent', 'batteryPct'])),
     lowerBatteryV: finiteNumber(firstDefined(raw, ['lower_battery_v', 'lowerBatteryV', 'lower_battery_level'])),
+    tileState: firstDefined(raw, ['tile_state', 'tileState']) ?? null,
+    orientation: finiteNumber(firstDefined(raw, ['orientation'])),
+    cargo: Array.isArray(raw.cargo) ? raw.cargo : null,
     turntable: normalizeTurntable(turntableSource),
     diagnostics: normalizeDiagnostics(raw)
   };
