@@ -484,3 +484,7 @@ body.zoomed .minimap{display:block}
 .src-pick{display:flex;gap:6px;align-items:center}
 .set-row[hidden],.grp[hidden],.bench-note[hidden]{display:none}
 @media (pointer:coarse){.set-row select,.set-row input[type="text"]{height:44px}}
+.belt-deck{fill:#3a3d42;stroke:#24262a;stroke-width:calc(.8px*var(--z))}
+.belt-strip{fill:#e02424;stroke:#9b1414;stroke-width:calc(.6px*var(--z))}
+.belt-roller{fill:#f5d000}
+.tile .tid{paint-order:stroke;stroke:#fff;stroke-width:3px}

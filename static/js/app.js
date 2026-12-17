@@ -536,8 +536,8 @@ var HT=20,PAD_H=6,DRUM_R=12,DRUM_H=26,TILT_DEG=45,SUN={x:-0.6,y:-0.8};
 var VIEW_MIN=0.6,VIEW_MAX=4,ROT_STEP=15,ZOOM_STEP=1.4;
 var V={s:1,rot:0,tx:0,ty:0};
 try{var savedView=JSON.parse(localStorage.getItem('kastor-view')||'null');if(savedView&&isFinite(savedView.s)&&isFinite(savedView.rot)&&isFinite(savedView.tx)&&isFinite(savedView.ty))V=savedView;}catch(e){}
-var M3={on:false,t:0,anim:0};   // t: 0 = flat plan view (default), 1 = full tilt
-try{if(localStorage.getItem('kastor-3d')==='1'){M3.on=true;M3.t=1;}}catch(e){}
+var M3={on:true,t:1,anim:0};   // t: 0 = flat plan view, 1 = full tilt (default)
+try{if(localStorage.getItem('kastor-3d')==='0'){M3.on=false;M3.t=0;}}catch(e){}
 function camera(){var a=TILT_DEG*M3.t*Math.PI/180;return {k:Math.cos(a),lift:Math.sin(a)};}
 function viewCenter(){var b=S.layout.bounds;return {x:b.x+b.w/2,y:b.y+b.h/2};}
 function rotVec(x,y,deg){var a=deg*Math.PI/180,c=Math.cos(a),s=Math.sin(a);return {x:x*c-y*s,y:x*s+y*c};}
@@ -608,6 +608,25 @@ function ghost3(q,r,cls,label,cam,zf){
   }
   if(label){var ct=P3(p.x,p.y,HT*0.5,cam);o+='<text class="ghost-t" x="'+f1(ct.x)+'" y="'+f1(ct.y)+'">'+label+'</text>';}
   void zf;
+  return o+'</g>';
+}
+// conveyor module on the tile top: round deck, red belt along the travel direction, yellow rollers
+function beltDir(t,L){
+  var rl=L.routeList||[],i=-1;
+  for(var k=0;k<rl.length;k++)if(rl[k][0]===t.q&&rl[k][1]===t.r){i=k;break;}
+  var a,b;
+  if(i>=0&&i<rl.length-1){a=px(t.q,t.r);b=px(rl[i+1][0],rl[i+1][1]);}
+  else if(i>0){a=px(rl[i-1][0],rl[i-1][1]);b=px(t.q,t.r);}
+  else{a=px(0,0);b=px(DIRS[0][0],DIRS[0][1]);}
+  return Math.atan2(b.y-a.y,b.x-a.x);
+}
+function beltSVG(cx,cy,r,ang,cam){
+  var z=HT+0.6,ux=Math.cos(ang),uy=Math.sin(ang),vx=-uy,vy=ux;
+  var at=function(u,v){return P3(cx+ux*u+vx*v,cy+uy*u+vy*v,z,cam);};
+  var disc=[];for(var k=0;k<28;k++){var t=k*Math.PI/14;disc.push(at(r*0.74*Math.cos(t),r*0.74*Math.sin(t)));}
+  var L=r*0.62,W=r*0.17,o='<g class="belt" aria-hidden="true"><polygon class="belt-deck" points="'+ptsStr(disc)+'"/>';
+  o+='<polygon class="belt-strip" points="'+ptsStr([at(-L,-W),at(L,-W),at(L,W),at(-L,W)])+'"/>';
+  for(var s=-1;s<=1;s+=2)for(var j=0;j<4;j++){var c=at(-L*0.75+j*L*0.5,s*W*2.1);o+='<circle class="belt-roller" cx="'+f1(c.x)+'" cy="'+f1(c.y)+'" r="'+f1(r*0.065*V.s)+'"/>';}
   return o+'</g>';
 }
 function renderMap(){
@@ -707,6 +726,7 @@ function renderMap(){
       var e=edgeSeg(p.x,p.y,HS-6.5,i,0.16).map(Number),a=P3(e[0],e[1],HT,cam),b=P3(e[2],e[3],HT,cam);
       h+='<line class="edge e-'+CLS[v.eff]+'" x1="'+f1(a.x)+'" y1="'+f1(a.y)+'" x2="'+f1(b.x)+'" y2="'+f1(b.y)+'"/>';
     });
+    if(cam.lift>0.02)h+=beltSVG(p.x,p.y,r,beltDir(t,L),cam);
     if(sel&&t.id===sel.id)h+='<polygon class="ring" points="'+ptsStr(projHex(p.x,p.y,HS+0.5,HT,cam))+'"/>';
     var ok=te.worst==='CLEAR';
     h+='<text class="tid" x="'+f1(ct.x-(ok?0:6*zf))+'" y="'+f1(ct.y-3*zf)+'">'+t.id+'</text>';
@@ -1306,7 +1326,7 @@ document.querySelectorAll('.ab[data-panel]').forEach(function(b){b.addEventListe
 var LAYERS={lyrRoute:'hide-route',lyrKeepout:'hide-keepout',lyrCoords:'hide-coords',lyrGrid:'hide-grid'};
 Object.keys(LAYERS).forEach(function(id){
   var el=$(id),cls=LAYERS[id];
-  try{if(localStorage.getItem('kastor-'+id)==='0')el.checked=false;}catch(e){}
+  try{var sv=localStorage.getItem('kastor-'+id);if(sv==='0')el.checked=false;else if(sv==='1')el.checked=true;}catch(e){}
   var apply=function(){$('mapWrap').classList.toggle(cls,!el.checked);};
   el.addEventListener('change',function(){apply();try{localStorage.setItem('kastor-'+id,el.checked?'1':'0');}catch(e){}});
   apply();
